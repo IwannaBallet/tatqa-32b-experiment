@@ -22,6 +22,15 @@
   순효과가 명확히 긍정적이라 옵션 C를 기본값으로 채택함.
 - **재시도 지표 재정의**: 기존 `n_retry_fixed`(정의 모호, "2차 Verifier가 통과시켰는가"만
   측정)를 폐기하고 아래 4개 지표로 대체함(자세한 배경: 위 2026-07-15 관련 로그 분석).
+- **2026-08-07 (멘토 미팅 8/7 피드백)**: Condition 3(Proposed)를 3a(블라인드형,
+  기존)와 3b(열람형, 신규)로 분리함. 기존 블라인드형 Verifier는 Calculator가 "사용했다"고
+  주장한 값만 표에서 재확인하므로, 값 추출은 정확했지만 계산 로직 자체가 틀린 경우(예:
+  "총계"를 물었는데 code가 세부 항목 하나만 참조)를 원천적으로 못 잡아낸다는 지적을 받음
+  — 지금까지 실험에서 Proposed가 PoT 대비 개선이 거의 없던 핵심 원인으로 지목됨. 이를
+  해결하기 위해 3b는 Verifier에게 Calculator의 `code`와 질문 원문까지 함께 전달해서 값
+  불일치(value_mismatch)와 로직 불일치(logic_mismatch)를 구분해 판정하게 함. 3a는 코드
+  변경 없이 그대로 유지해 두 구조를 ablation 비교함(자세한 배경 및 파일럿 설계:
+  verifier_redesign_literate_pilot.md).
 
 ## 사용할 데이터
 
@@ -179,7 +188,7 @@ Calculator에게 전달되어 정답을 훼손할 위험이 있다는 점을 인
 
 ---
 
-## Condition 3: Proposed Method
+## Condition 3a: Proposed Method (블라인드형 Verifier)
 
 ### 흐름
 1. Calculator 호출 → used_values, code, answer 받음
@@ -196,6 +205,82 @@ Calculator에게 전달되어 정답을 훼손할 위험이 있다는 점을 인
 - Calculator 최대 2회, Verifier 최대 2회 호출 (재시도 포함).
 - 로그에 각 단계 결과를 전부 남길 것 (나중에 Precision/Recall 계산 및 에러 분석에 필요):
   - 1차 Calculator 출력, 1차 Verifier 출력, (재시도 시) 2차 Calculator 출력, 2차 Verifier 출력, 최종 채택 값
+- `run_poc.py --conditions 3` 으로 실행 (기존 Condition 3와 동일, 이름만 3a로 재명명해서 문서화).
+
+---
+
+## Condition 3b: Proposed Method (열람형 Verifier, 2026-08-07 재설계)
+
+블라인드형(3a)과 흐름은 동일하되, Verifier가 매 호출마다 `used_values`뿐 아니라
+Calculator의 `code`와 질문 원문까지 함께 받는다는 점, 그리고 값 불일치와 로직
+불일치를 분리해서 판정한다는 점이 다르다.
+
+### Verifier 시스템 프롬프트 (3a와 다른 부분만)
+```
+당신은 다른 어시스턴트(Calculator)가 재무제표 표에서 값을 추출하고 계산한 결과를
+검증하는 검증자입니다. 아래 정보를 모두 전달받습니다: 원본 표, 질문, Calculator가
+"사용했다"고 주장하는 항목명과 값의 목록, 그리고 Calculator가 실제로 실행한 파이썬 코드.
+
+절차:
+1. 표를 처음부터 독립적으로 읽고, 주어진 각 항목명에 해당하는 실제 값을 스스로 찾습니다.
+   Calculator가 주장한 값과 대조하여 값 자체의 불일치가 있는지 확인합니다.
+2. Calculator의 code를 검토하여, 질문이 요구하는 계산과 code가 실제로 수행하는 연산이
+   일치하는지 확인합니다. 예를 들어 질문이 "총계"를 묻는데 code가 세부 항목 하나만
+   참조하거나, 질문이 "감소분"을 묻는데 code가 반대 부호로 계산하는 경우 등을 확인합니다.
+3. 값 불일치와 로직 불일치를 구분하여 아래 JSON 형식으로만 답하세요.
+
+{
+  "verified_values": {"<항목명>": <Verifier가 독립적으로 찾은 값>, ...},
+  "value_mismatches": ["<값 자체가 표와 다른 항목명만 나열>"],
+  "logic_mismatch": true,
+  "logic_mismatch_reason": "<logic_mismatch가 true인 경우, 질문 의도와 code가 실제로
+    다른 이유를 한 문장으로. false면 null>"
+}
+```
+
+### Verifier 유저 프롬프트 템플릿
+```
+표:
+{table_as_text}
+
+질문: {question}
+
+다음은 다른 어시스턴트가 계산에 사용했다고 주장하는 값과 실제로 실행한 코드입니다.
+값이 표와 일치하는지, 그리고 코드가 질문이 요구하는 계산과 일치하는지 독립적으로
+확인하세요.
+사용한 값: {calculator_used_values_as_json}
+실행한 코드:
+{calculator_code}
+```
+
+### 재시도 피드백 — 옵션 D (값/로직 불일치 구분)
+```
+아래 문제가 발견되었습니다.
+- 값 불일치: {item}, 이전에 사용한 값 {calculator_value}, 표를 재확인하세요. (해당 시,
+  valid_mismatches 각 항목마다 반복)
+- 계산 로직 문제: {logic_mismatch_reason} (logic_mismatch가 true인 경우만)
+이를 반영하여 코드를 다시 작성하고 답하세요.
+(위와 동일한 JSON 형식으로 재답변)
+```
+
+### 흐름 (3a와 다른 부분만)
+4. Verifier 호출 — used_values + code + question 함께 전달 (3a는 used_values만)
+5. `value_mismatches`도 없고 `logic_mismatch`도 false → 실행 결과값을 최종 answer로
+   채택, 종료
+6. `value_mismatches`(유효한 것 기준)가 있거나 `logic_mismatch`가 true → 옵션 D
+   피드백을 Calculator에 전달, 1회 재시도
+8. 재시도 후에도 유효한 value_mismatch가 있거나 logic_mismatch가 true → 최종
+   실패(Fail)로 기록
+
+### 실행/로그
+- `run_poc.py --conditions 3b` 로 실행. 출력 파일은 `results/poc_{model}_condition3b.jsonl`.
+- `verifier_call_1`/`verifier_call_2`에 `value_mismatches`, `valid_mismatches`,
+  `invalid_mismatch_items`, `self_consistent_mismatch_items`, `logic_mismatch`,
+  `logic_mismatch_reason` 필드가 추가로 남는다(3a의 `mismatches` 대신).
+- `poc_summary.json`의 `condition3b`에 `n_logic_mismatch_flagged`(logic_mismatch가
+  true로 판정된 재시도 건수)가 추가로 집계된다.
+- 3a와 3b는 같은 `calculator_call_1`(shared calculator)을 공유하므로, 두 조건을
+  같이 돌리면 EM 차이는 순수하게 "Verifier가 code까지 보는지 여부"만 반영한다.
 
 ---
 
@@ -239,6 +324,7 @@ results/
   poc_{model}_condition1.jsonl
   poc_{model}_condition2.jsonl
   poc_{model}_condition3.jsonl
+  poc_{model}_condition3b.jsonl
   poc_summary.json
 ```
 model에는 실제 모델명을 슬래시 없이 사용(예: qwen3-4b, qwen3-14b, llama3.2-3b).
@@ -258,7 +344,7 @@ model에는 실제 모델명을 슬래시 없이 사용(예: qwen3-4b, qwen3-14b
   "table_uid": "...",
   "table": [["..."]],
 
-  "condition": "1 | 2 | 3",
+  "condition": "1 | 2 | 3 | 3b",
   "model": "qwen3:4b-instruct | qwen3:14b-instruct | llama3.2:3b | ...",
 
   "predicted_answer": "...",
@@ -288,6 +374,11 @@ model에는 실제 모델명을 슬래시 없이 사용(예: qwen3-4b, qwen3-14b
 ```
 (Condition 1/2는 calculator_call_1만 있고 verifier_call_1은 null, retried는 항상 false)
 
+Condition 3b의 `verifier_call_1`/`verifier_call_2`는 위 예시의 `mismatches` 대신
+`value_mismatches`, `valid_mismatches`, `invalid_mismatch_items`,
+`self_consistent_mismatch_items`, `logic_mismatch`(bool), `logic_mismatch_reason`
+(string 또는 null) 필드를 가진다 (위 "Condition 3b" 섹션 참고).
+
 ### 요약 파일 (poc_summary.json)
 ```json
 {
@@ -313,6 +404,10 @@ model에는 실제 모델명을 슬래시 없이 사용(예: qwen3-4b, qwen3-14b
         "n_retry_verifier_satisfied_but_still_wrong": 0,
         "n_retry_invalid_mismatch": 0,
         "avg_latency_seconds": 0.0
+      },
+      "condition3b": {
+        "...": "condition3와 동일한 필드 전부 + 아래 추가 필드",
+        "n_logic_mismatch_flagged": 0
       }
     }
   }

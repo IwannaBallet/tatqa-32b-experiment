@@ -200,6 +200,73 @@ VERIFIER_FEW_SHOT = f"""
 VERIFIER_SYSTEM = VERIFIER_SYSTEM_BASE + VERIFIER_FEW_SHOT
 
 
+# ---------------------------------------------------------------------------
+# Condition 3b: "literate" Verifier (verifier_redesign_literate_pilot.md).
+# Unlike Condition 3a/VERIFIER_SYSTEM above (blind: only sees used_values),
+# this Verifier also sees Calculator's code and the question, so it can catch
+# a wrong calculation LOGIC even when every extracted value is individually
+# correct (e.g. question asks for a "total" but code only sums a subset).
+# ---------------------------------------------------------------------------
+VERIFIER_SYSTEM_BASE_LITERATE = """당신은 다른 어시스턴트(Calculator)가 재무제표 표에서 값을 추출하고 계산한 결과를 검증하는 검증자입니다. 아래 정보를 모두 전달받습니다: 원본 표, 질문, Calculator가 "사용했다"고 주장하는 항목명과 값의 목록, 그리고 Calculator가 실제로 실행한 파이썬 코드.
+
+절차:
+1. 표를 처음부터 독립적으로 읽고, 주어진 각 항목명에 해당하는 실제 값을 스스로 찾습니다. Calculator가 주장한 값과 대조하여 값 자체의 불일치가 있는지 확인합니다.
+2. Calculator의 code를 검토하여, 질문이 요구하는 계산과 code가 실제로 수행하는 연산이 일치하는지 확인합니다. 예를 들어 질문이 "총계"를 묻는데 code가 세부 항목 하나만 참조하거나, 질문이 "감소분"을 묻는데 code가 반대 부호로 계산하는 경우 등을 확인합니다.
+3. 값 불일치와 로직 불일치를 구분하여 아래 JSON 형식으로만 답하세요.
+
+{
+  "verified_values": {
+    "<항목명1>": <Verifier가 독립적으로 찾은 값1>,
+    "<항목명2>": <Verifier가 독립적으로 찾은 값2>
+  },
+  "value_mismatches": ["<값 자체가 표와 다른 항목명만 나열, 없으면 빈 배열>"],
+  "logic_mismatch": true,
+  "logic_mismatch_reason": "<logic_mismatch가 true인 경우, 질문 의도와 code가 실제로 다른 이유를 한 문장으로. false면 null>"
+}"""
+
+VERIFIER_USER_TEMPLATE_LITERATE = """표:
+{table_as_text}
+
+질문: {question}
+
+다음은 다른 어시스턴트가 계산에 사용했다고 주장하는 값과 실제로 실행한 코드입니다. 값이 표와 일치하는지, 그리고 코드가 질문이 요구하는 계산과 일치하는지 독립적으로 확인하세요.
+사용한 값: {calculator_used_values_json}
+실행한 코드:
+{calculator_code}"""
+
+VERIFIER_FEW_SHOT_LITERATE = f"""
+
+아래는 참고 예시입니다 (실제 문제와는 무관한 별도 예시입니다):
+
+표:
+{_FS1_TABLE}
+
+질문: {_FS1_Q}
+
+다음은 다른 어시스턴트가 계산에 사용했다고 주장하는 값과 실제로 실행한 코드입니다. 값이 표와 일치하는지, 그리고 코드가 질문이 요구하는 계산과 일치하는지 독립적으로 확인하세요.
+사용한 값: {{"Leasehold improvements (January 3, 2020)": 203, "Leasehold improvements (December 28, 2018)": 206}}
+실행한 코드:
+result = 203 - 206
+
+답:
+{{
+  "verified_values": {{
+    "Leasehold improvements (January 3, 2020)": 203,
+    "Leasehold improvements (December 28, 2018)": 206
+  }},
+  "value_mismatches": [],
+  "logic_mismatch": false,
+  "logic_mismatch_reason": null
+}}"""
+
+VERIFIER_SYSTEM_LITERATE = VERIFIER_SYSTEM_BASE_LITERATE + VERIFIER_FEW_SHOT_LITERATE
+
+CALCULATOR_RETRY_FEEDBACK_TEMPLATE_LITERATE = """아래 문제가 발견되었습니다.
+{issue_lines}
+이를 반영하여 코드를 다시 작성하고 답하세요.
+(위와 동일한 JSON 형식으로 재답변)"""
+
+
 def normalize_label(s) -> str:
     s = str(s).lower()
     return re.sub(r"[^0-9a-z가-힣]+", "", s)
@@ -554,6 +621,59 @@ def run_verifier(client, model, table_text, used_values: dict):
     return call
 
 
+def run_verifier_literate(client, model, table_text, question, used_values: dict, code: str):
+    """Condition 3b's Verifier call: same value-mismatch handling as run_verifier,
+    plus a logic_mismatch/logic_mismatch_reason judgment on Calculator's code
+    (verifier_redesign_literate_pilot.md)."""
+    user = VERIFIER_USER_TEMPLATE_LITERATE.format(
+        table_as_text=table_text,
+        question=question,
+        calculator_used_values_json=json.dumps(used_values, ensure_ascii=False),
+        calculator_code=code,
+    )
+    raw = call_llm(client, model, VERIFIER_SYSTEM_LITERATE, user)
+    parsed, err = extract_json(raw)
+    call = {
+        "verified_values": {}, "value_mismatches": [], "valid_mismatches": [],
+        "invalid_mismatch_items": [], "self_consistent_mismatch_items": [],
+        "logic_mismatch": False, "logic_mismatch_reason": None,
+        "raw_response": raw, "parse_error": err,
+    }
+    if parsed is None or not isinstance(parsed, dict):
+        # Fail-safe: can't determine mismatches, so treat everything as unverified
+        # (forces the retry / Fail path rather than silently accepting).
+        call["value_mismatches"] = list(used_values.keys())
+        call["valid_mismatches"] = list(used_values.keys())
+        call["logic_mismatch"] = True
+        call["logic_mismatch_reason"] = "verifier_response_unparseable"
+        return call
+    vv = parsed.get("verified_values")
+    call["verified_values"] = vv if isinstance(vv, dict) else {}
+    mm = parsed.get("value_mismatches")
+    call["value_mismatches"] = mm if isinstance(mm, list) else []
+    valid, invalid, self_consistent = validate_mismatches(used_values, call["value_mismatches"], call["verified_values"])
+    call["valid_mismatches"] = valid
+    call["invalid_mismatch_items"] = invalid
+    call["self_consistent_mismatch_items"] = self_consistent
+    call["logic_mismatch"] = bool(parsed.get("logic_mismatch"))
+    call["logic_mismatch_reason"] = parsed.get("logic_mismatch_reason")
+    return call
+
+
+def build_literate_retry_feedback(used_values: dict, valid_mismatches: list, logic_mismatch: bool, logic_mismatch_reason) -> str:
+    """Option D (verifier_redesign_literate_pilot.md): keep value-mismatch and
+    logic-mismatch feedback distinguishable in the retry prompt, so the
+    Calculator can tell whether it misread a cell vs. picked the wrong formula."""
+    lines = []
+    for item in valid_mismatches:
+        val = used_values.get(item, "?")
+        lines.append(f"- 값 불일치: {item}, 이전에 사용한 값 {val}, 표를 재확인하세요.")
+    if logic_mismatch:
+        reason = logic_mismatch_reason or "질문 의도와 code가 실제로 수행한 계산이 다릅니다."
+        lines.append(f"- 계산 로직 문제: {reason}")
+    return CALCULATOR_RETRY_FEEDBACK_TEMPLATE_LITERATE.format(issue_lines="\n".join(lines))
+
+
 def em_match(value, gold_q: dict) -> bool:
     """Whether `value` matches gold_q's answer under the official TAT-QA EM metric
     (same scoring path as score_record) -- used to judge calculator_call_1's own
@@ -680,6 +800,60 @@ def build_condition3_record(client, model, doc, q, table_text, calc1, calc1_late
     if not verif2["valid_mismatches"]:
         rec["predicted_answer"] = calc2["code_exec_result"]
     # else: still validly mismatched after retry -> Fail (predicted_answer stays None)
+    return done()
+
+
+def build_condition3b_record(client, model, doc, q, table_text, calc1, calc1_latency):
+    """Condition 3b (열람형 Verifier, verifier_redesign_literate_pilot.md): same
+    retry structure as Condition 3a (build_condition3_record) but the Verifier
+    also sees Calculator's code/question and can flag a logic_mismatch, and the
+    retry feedback (Option D) distinguishes value vs. logic issues."""
+    t_extra_start = time.perf_counter()
+    rec = build_record(doc, q, "3b", model)
+    rec["calculator_call_1"] = calc1
+
+    def done():
+        rec["latency_seconds"] = calc1_latency + (time.perf_counter() - t_extra_start)
+        rec["timestamp"] = datetime.now(timezone.utc).isoformat()
+        return rec
+
+    if calc1["code_exec_error"] is not None:
+        return done()  # exec/parse error -> Fail, no retry (spec: separate from verifier retry)
+    if calc1["internal_inconsistency"]:
+        return done()  # code doesn't use its own used_values -> Fail, no point asking Verifier
+
+    verif1 = run_verifier_literate(client, model, table_text, q["question"], calc1["used_values"], calc1["code"])
+    rec["verifier_call_1"] = verif1
+
+    if not verif1["value_mismatches"] and not verif1["logic_mismatch"]:
+        rec["predicted_answer"] = calc1["code_exec_result"]
+        return done()
+
+    if not verif1["valid_mismatches"] and not verif1["logic_mismatch"]:
+        # Fix 2 (carried over from 3a): every claimed value mismatch is a
+        # hallucinated/unrelated item name -- and no logic issue either -- so
+        # don't retry on it.
+        rec["retry_skipped_invalid_mismatch"] = True
+        rec["predicted_answer"] = calc1["code_exec_result"]
+        return done()
+
+    rec["retried"] = True
+    feedback = build_literate_retry_feedback(
+        calc1["used_values"], verif1["valid_mismatches"], verif1["logic_mismatch"], verif1["logic_mismatch_reason"],
+    )
+
+    calc2 = run_calculator(client, model, table_text, q["question"], feedback=feedback)
+    rec["calculator_call_2"] = calc2
+    if calc2["code_exec_error"] is not None:
+        return done()
+    if calc2["internal_inconsistency"]:
+        return done()
+
+    verif2 = run_verifier_literate(client, model, table_text, q["question"], calc2["used_values"], calc2["code"])
+    rec["verifier_call_2"] = verif2
+    if not verif2["valid_mismatches"] and not verif2["logic_mismatch"]:
+        rec["predicted_answer"] = calc2["code_exec_result"]
+    # else: still validly mismatched or logic-mismatched after retry -> Fail
     return done()
 
 
@@ -862,14 +1036,14 @@ def mismatch_flagged(item_name, mismatches):
     return any(normalize_label(m) == norm_item for m in mismatches)
 
 
-def verify_shared_calculator_consistency(short, tag_suffix, model):
-    """Fix 1 sanity check: condition2 and condition3's calculator_call_1 must be
-    byte-for-byte the same record for every question, since both are now built
+def verify_shared_calculator_consistency(short, tag_suffix, model, cond3_label="3"):
+    """Fix 1 sanity check: condition2 and condition3(/3b)'s calculator_call_1 must
+    be byte-for-byte the same record for every question, since both are now built
     from one shared Calculator call. Raises AssertionError if they ever diverge."""
     path2 = RESULTS_DIR / f"poc_{short}_condition2{tag_suffix}.jsonl"
-    path3 = RESULTS_DIR / f"poc_{short}_condition3{tag_suffix}.jsonl"
+    path3 = RESULTS_DIR / f"poc_{short}_condition{cond3_label}{tag_suffix}.jsonl"
     if not (path2.exists() and path3.exists()):
-        print(f"[shared-calculator check] model={model}: skipped (condition2/3 file missing)")
+        print(f"[shared-calculator check] model={model}: skipped (condition2/{cond3_label} file missing)")
         return
 
     def load(path):
@@ -885,24 +1059,25 @@ def verify_shared_calculator_consistency(short, tag_suffix, model):
     for uid, c2 in m2.items():
         c3 = m3.get(uid)
         if c3 is None:
-            mismatched.append((uid, "missing_in_condition3"))
+            mismatched.append((uid, f"missing_in_condition{cond3_label}"))
         elif c2.get("code") != c3.get("code") or c2.get("used_values") != c3.get("used_values"):
             mismatched.append((uid, "code_or_used_values_differ"))
 
     ok = not mismatched
-    print(f"[shared-calculator check] model={model}: "
+    print(f"[shared-calculator check] model={model} (condition2 vs {cond3_label}): "
           f"{'ALL MATCH' if ok else str(len(mismatched)) + ' MISMATCHES'} "
           f"({len(m2)} questions compared)")
     if not ok:
         for uid, reason in mismatched[:10]:
             print(f"    MISMATCH uid={uid} ({reason})")
-    assert ok, f"calculator_call_1 mismatch between condition2/condition3 for model={model}: {mismatched}"
+    assert ok, f"calculator_call_1 mismatch between condition2/condition{cond3_label} for model={model}: {mismatched}"
 
 
-def process_verifier_for_audit(state, model, q_uid, table_uid, table_rows, calc_call, verif_call, call_idx):
+def process_verifier_for_audit(state, model, condition, q_uid, table_uid, table_rows, calc_call, verif_call, call_idx):
     for item_name, claimed_value in calc_call["used_values"].items():
         verdict, matched_row = oracle_judge(table_rows, item_name, claimed_value)
-        flagged = mismatch_flagged(item_name, verif_call["mismatches"])
+        mismatch_names = verif_call.get("mismatches", verif_call.get("value_mismatches", []))
+        flagged = mismatch_flagged(item_name, mismatch_names)
         audit_rec = {
             "model": model,
             "question_uid": q_uid,
@@ -915,7 +1090,7 @@ def process_verifier_for_audit(state, model, q_uid, table_uid, table_rows, calc_
             "verifier_flagged_mismatch": flagged,
             "table": table_rows,
         }
-        stats = state["oracle_stats"][model]
+        stats = state["oracle_stats"][(model, condition)]
         if verdict == "ambiguous":
             stats["n_ambiguous"] += 1
             state["audit_ambiguous"].append(audit_rec)
@@ -942,7 +1117,10 @@ def main():
     parser.add_argument("--end", type=int, default=None, help="slice end index into poc_sample.json (for chunked/resumed runs)")
     parser.add_argument("--append", action="store_true", help="append to existing per-condition jsonl instead of overwriting (use for later chunks of a split run)")
     parser.add_argument("--models", nargs="+", default=list(MODELS.keys()), help="subset of models to run")
-    parser.add_argument("--conditions", nargs="+", type=int, default=[1, 2, 3], help="subset of conditions to run")
+    parser.add_argument("--conditions", nargs="+", type=str, default=["1", "2", "3"],
+                         help="subset of conditions to run: 1 (Standard), 2 (PoT), "
+                              "3 (Proposed, blind Verifier), 3b (Proposed, literate Verifier -- "
+                              "sees Calculator's code, see verifier_redesign_literate_pilot.md)")
     parser.add_argument("--no-summary", action="store_true", help="skip writing poc_summary.json/audit_sample.jsonl (use build_summary.py once all chunks are done)")
     parser.add_argument("--tag", default="", help="suffix appended to all output filenames, e.g. --tag v2 -> poc_qwen_condition2_v2.jsonl / poc_summary_v2.json")
     parser.add_argument("--sample", default=str(SAMPLE_PATH), help="path to sample json file (default: filtered_tatqa/poc_sample.json)")
@@ -960,22 +1138,24 @@ def main():
     client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
 
     state = {
-        "oracle_stats": {m: {"tp": 0, "fp": 0, "fn": 0, "tn": 0, "n_ambiguous": 0} for m in args.models},
+        "oracle_stats": {(m, c): {"tp": 0, "fp": 0, "fn": 0, "tn": 0, "n_ambiguous": 0}
+                          for m in args.models for c in args.conditions},
         "audit_pool": [],
         "audit_ambiguous": [],
     }
     meters = {}
     latency_by_mc = {}
-    retry_stats = {m: {
+    retry_stats = {(m, c): {
         "n_retried": 0,
         "n_retry_truly_fixed": 0,
         "n_retry_regressed": 0,
         "n_retry_verifier_satisfied_but_still_wrong": 0,
         "n_retry_invalid_mismatch": 0,
-    } for m in args.models}
+        "n_logic_mismatch_flagged": 0,
+    } for m in args.models for c in args.conditions}
     inconsistency_stats = {m: {c: 0 for c in args.conditions} for m in args.models}
     file_mode = "a" if args.append else "w"
-    needs_shared_calc = any(c in (2, 3) for c in args.conditions)
+    needs_shared_calc = any(c in ("2", "3", "3b") for c in args.conditions)
 
     for model in args.models:
         short = MODELS[model]
@@ -1002,28 +1182,29 @@ def main():
                 )
 
                 for condition in args.conditions:
-                    if condition == 1:
+                    if condition == "1":
                         rec = run_condition1(client, model, doc, q)
-                    elif condition == 2:
+                    elif condition == "2":
                         rec = build_condition2_record(doc, q, model, shared_calc1, shared_calc1_latency)
                     else:
-                        rec = build_condition3_record(
+                        builder = build_condition3b_record if condition == "3b" else build_condition3_record
+                        rec = builder(
                             client, model, doc, q, table_text, shared_calc1, shared_calc1_latency,
                         )
                         if rec["verifier_call_1"] is not None:
                             process_verifier_for_audit(
-                                state, model, q["uid"], doc["table"]["uid"], doc["table"]["table"],
+                                state, model, condition, q["uid"], doc["table"]["uid"], doc["table"]["table"],
                                 rec["calculator_call_1"], rec["verifier_call_1"], 1,
                             )
                         if rec["retry_skipped_invalid_mismatch"]:
-                            retry_stats[model]["n_retry_invalid_mismatch"] += 1
+                            retry_stats[(model, condition)]["n_retry_invalid_mismatch"] += 1
                         if rec["retried"] and rec["verifier_call_2"] is not None:
                             process_verifier_for_audit(
-                                state, model, q["uid"], doc["table"]["uid"], doc["table"]["table"],
+                                state, model, condition, q["uid"], doc["table"]["uid"], doc["table"]["table"],
                                 rec["calculator_call_2"], rec["verifier_call_2"], 2,
                             )
 
-                    if condition in (2, 3):
+                    if condition in ("2", "3", "3b"):
                         calc1_inc = bool(rec["calculator_call_1"] and rec["calculator_call_1"]["internal_inconsistency"])
                         calc2_inc = bool(rec.get("calculator_call_2") and rec["calculator_call_2"]["internal_inconsistency"])
                         if calc1_inc or calc2_inc:
@@ -1033,17 +1214,20 @@ def main():
 
                     # Fix 3: redefined retry-effect metrics, computed only now that
                     # rec["is_correct"] (final) has been scored above.
-                    if condition == 3 and rec["retried"]:
-                        retry_stats[model]["n_retried"] += 1
+                    if condition in ("3", "3b") and rec["retried"]:
+                        rs = retry_stats[(model, condition)]
+                        rs["n_retried"] += 1
                         calc1_correct = em_match(rec["calculator_call_1"]["code_exec_result"], q)
                         final_correct = rec["is_correct"]
                         if not calc1_correct and final_correct:
-                            retry_stats[model]["n_retry_truly_fixed"] += 1
+                            rs["n_retry_truly_fixed"] += 1
                         if calc1_correct and not final_correct:
-                            retry_stats[model]["n_retry_regressed"] += 1
+                            rs["n_retry_regressed"] += 1
                         verifier_satisfied = rec["predicted_answer"] is not None
                         if verifier_satisfied and not final_correct:
-                            retry_stats[model]["n_retry_verifier_satisfied_but_still_wrong"] += 1
+                            rs["n_retry_verifier_satisfied_but_still_wrong"] += 1
+                        if condition == "3b" and rec["verifier_call_1"].get("logic_mismatch"):
+                            rs["n_logic_mismatch_flagged"] += 1
 
                     if rec["is_correct"]:
                         n_correct_running[condition] += 1
@@ -1059,8 +1243,10 @@ def main():
             for fout in file_handles.values():
                 fout.close()
 
-        if 2 in args.conditions and 3 in args.conditions:
-            verify_shared_calculator_consistency(short, tag_suffix, model)
+        if "2" in args.conditions and "3" in args.conditions:
+            verify_shared_calculator_consistency(short, tag_suffix, model, cond3_label="3")
+        if "2" in args.conditions and "3b" in args.conditions:
+            verify_shared_calculator_consistency(short, tag_suffix, model, cond3_label="3b")
 
     if args.no_summary:
         print("\n--no-summary set: skipping poc_summary.json/audit_sample.jsonl "
@@ -1082,26 +1268,29 @@ def main():
             n_total = len(raw)
             n_correct = sum(1 for d in raw if d["em"] == 1.0)
             cond_summary = {"em": em, "n_correct": n_correct, "n_total": n_total}
-            if condition in (2, 3):
+            if condition in ("2", "3", "3b"):
                 cond_summary["n_internal_inconsistency"] = inconsistency_stats[model][condition]
-            if condition == 3:
-                st = state["oracle_stats"][model]
+            if condition in ("3", "3b"):
+                st = state["oracle_stats"][(model, condition)]
                 precision = st["tp"] / (st["tp"] + st["fp"]) if (st["tp"] + st["fp"]) > 0 else None
                 recall = st["tp"] / (st["tp"] + st["fn"]) if (st["tp"] + st["fn"]) > 0 else None
-                lat = latency_by_mc[(model, 3)]
+                lat = latency_by_mc[(model, condition)]
+                rs = retry_stats[(model, condition)]
                 cond_summary.update({
                     "verifier_precision": precision,
                     "verifier_recall": recall,
                     "n_ambiguous": st["n_ambiguous"],
                     "automated_not_manually_validated": True,
-                    "n_retried": retry_stats[model]["n_retried"],
-                    "n_retry_truly_fixed": retry_stats[model]["n_retry_truly_fixed"],
-                    "n_retry_regressed": retry_stats[model]["n_retry_regressed"],
+                    "n_retried": rs["n_retried"],
+                    "n_retry_truly_fixed": rs["n_retry_truly_fixed"],
+                    "n_retry_regressed": rs["n_retry_regressed"],
                     "n_retry_verifier_satisfied_but_still_wrong":
-                        retry_stats[model]["n_retry_verifier_satisfied_but_still_wrong"],
-                    "n_retry_invalid_mismatch": retry_stats[model]["n_retry_invalid_mismatch"],
+                        rs["n_retry_verifier_satisfied_but_still_wrong"],
+                    "n_retry_invalid_mismatch": rs["n_retry_invalid_mismatch"],
                     "avg_latency_seconds": (sum(lat) / len(lat)) if lat else 0.0,
                 })
+                if condition == "3b":
+                    cond_summary["n_logic_mismatch_flagged"] = rs["n_logic_mismatch_flagged"]
             model_summary[f"condition{condition}"] = cond_summary
         summary["results"][model] = model_summary
 
